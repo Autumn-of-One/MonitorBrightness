@@ -40,12 +40,16 @@ class BrightnessPanel : Form {
     }
     bool busy,dragging,error,closing;
     int? pending;
+    readonly Timer retry=new Timer{Interval=3000};
+    bool rescan;
+    string status="正在检测显示器";
     const string RunPath=@"Software\Microsoft\Windows\CurrentVersion\Run";
     const string AppName="MonitorBrightness";
     string Command {get{return "\""+Application.ExecutablePath+"\" /silent";}}
     bool AutoStart {get{return (string)Registry.GetValue(@"HKEY_CURRENT_USER\"+RunPath,AppName,null)==Command;}}
 
     BrightnessPanel(){
+        retry.Tick+=delegate{RefreshValue();};
         Text="显示器亮度";
         DoubleBuffered=true;
         FormBorderStyle=FormBorderStyle.None;
@@ -112,7 +116,16 @@ class BrightnessPanel : Form {
             }
             if(m.Msg==Tray.Wheel) ScrollLevel(m.WParam.ToInt32());
             if(m.Msg==0x312) Step(m.WParam.ToInt32()==1?1:-1);
-            if(m.Msg==0x7e || (m.Msg==0x218 && m.WParam.ToInt32()==18)) RefreshValue();
+            if(m.Msg==0x7e || (m.Msg==0x218 && m.WParam.ToInt32()==18)){
+                pending=null;
+                Capture=false;
+                remainder=0;
+                level=-1;
+                status="正在检测显示器";
+                Invalidate();
+                if(busy)rescan=true;
+                else RefreshValue();
+            }
         }
         base.WndProc(ref m);
     }
@@ -128,7 +141,7 @@ class BrightnessPanel : Form {
         Change(level+amount);
     }
     void Change(float value){
-        if(closing)return;
+        if(closing || level<0)return;
         position=Math.Max(0,Math.Min(100,value));
         int next=(int)Math.Round(position);
         if(next==level && !error){Invalidate();return;}
@@ -144,29 +157,37 @@ class BrightnessPanel : Form {
         busy=true;
         pending=null;
         int result=-1;
+        string failure=Hardware.Failed;
         try{
             // While dragging, send only the newest request. Verify once input settles.
             result=await System.Threading.Tasks.Task.Run(()=>Hardware.Access(goal,false));
-            if(goal.HasValue && !pending.HasValue){
+            if(goal.HasValue && !pending.HasValue && !rescan){
                 await System.Threading.Tasks.Task.Delay(80);
-                if(!pending.HasValue)
+                if(!pending.HasValue && !rescan)
                     result=await System.Threading.Tasks.Task.Run(()=>Hardware.Access(goal));
             }
         }
-        catch(Exception ex){System.Diagnostics.Debug.WriteLine(ex);}
+        catch(Exception ex){
+            if(ex.Message==Hardware.VirtualOnly || ex.Message==Hardware.Waiting)failure=ex.Message;
+            pending=null;
+        }
         busy=false;
+        if(rescan && !closing){rescan=false;Run(null);return;}
         if(pending.HasValue){Run(pending);return;}
         if(closing){Close();return;}
         level=result;error=result<0;
+        retry.Enabled=error;
+        status=error?failure:"";
+        if(error)Capture=false;
         if(!dragging) position=Math.Max(0,result);
-        tray.Tip(error?"亮度读取或设置失败":"显示器亮度 "+level+"%  ·  滚轮调节");
-        if(error && !Visible)popup.Flash("调节失败",scale);
+        tray.Tip(error?status:"显示器亮度 "+level+"%  ·  滚轮调节");
+        if(error && goal.HasValue && !Visible)popup.Flash("调节失败",scale);
         Invalidate();
     }
     protected override void OnFormClosing(FormClosingEventArgs e){
         if(busy && e.CloseReason==CloseReason.UserClosing){closing=true;e.Cancel=true;return;}
         Tray.UnregisterHotKey(Handle,1);Tray.UnregisterHotKey(Handle,2);
-        tray.Dispose();popup.Dispose();menu.Dispose();
+        retry.Dispose();tray.Dispose();popup.Dispose();menu.Dispose();
         base.OnFormClosing(e);
         Application.ExitThread();
     }
@@ -175,6 +196,7 @@ class BrightnessPanel : Form {
         float x=pt.X/scale,y=pt.Y/scale;
         if(y<=50 && x>=340)return 5;
         if(y<=50 && x>=300)return 6;
+        if(level<0)return -1;
         if(y>=148 && y<=196 && x>=10 && x<=378)return 4;
         if(y>=207 && y<=245 && x>=24 && x<364 && (x-24)%87<79)return (int)((x-24)/87);
         return -1;
@@ -266,8 +288,13 @@ class BrightnessPanel : Form {
             float width=g.MeasureString(number,font,300,StringFormat.GenericTypographic).Width;
             if(level>=0)g.DrawString("%",unit,Brushes.White,26+width,77,StringFormat.GenericTypographic);
         }
-        string warning=error?"读写失败，请检查 DDC/CI":!tray.Available?"托盘不可用，请从任务栏打开":!up||!down?"全局快捷键被占用":!tray.WheelEnabled?"托盘滚轮不可用":"";
+        string warning=level<0?status:!tray.Available?"托盘不可用，请从任务栏打开":!up||!down?"全局快捷键被占用":!tray.WheelEnabled?"托盘滚轮不可用":"";
         if(warning!="")LabelAt(g,warning,20,126,348,23,12,Color.LightSalmon,true,false);
+        if(level<0){
+            LabelAt(g,"连接后自动恢复亮度控制",20,161,348,35,15,Color.White,true,false);
+            LabelAt(g,"每 3 秒自动检测",20,198,348,30,13,Muted,true,false);
+            return;
+        }
         float end=30+position*3.28f;
         using(var rail=new SolidBrush(Color.FromArgb(61,66,84)))Pill(g,rail,25,167,338,10);
         using(var fill=new LinearGradientBrush(new Rectangle(24,0,340,10),Color.FromArgb(244,142,106),Gold,0f))
